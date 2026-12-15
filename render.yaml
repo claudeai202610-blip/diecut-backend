@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: diecut-backend
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
