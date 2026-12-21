@@ -274,7 +274,7 @@ def _parse_path(d):
             i += 1
     if pts:
         subs.append(np.array(pts))
-    return [s for s in subs if len(s) >= 8]
+    return [s for s in subs if len(s) >= 3]
 
 
 def _parse_rgb(s):
@@ -312,6 +312,9 @@ def piece_from_pdf_vector(svg, piece_w_mm):
         a, b, c, dd, e, f = [float(v) for v in tm.group(1).replace(",", " ").split()]
         subs = [np.c_[s[:, 0] * a + s[:, 1] * c + e, s[:, 0] * b + s[:, 1] * dd + f] for s in subs]
     subs = [s * K_PT for s in subs]
+    subs = [s for s in subs if poly_area(s) > 1.0]
+    if not subs:
+        return None
     subs.sort(key=poly_area, reverse=True)
     pc.outers = [subs[0]]
     pc.holes = subs[1:]
@@ -530,3 +533,212 @@ def process(in_path, kind, outdir, sheet_long=SHEET_LONG_MM, sheet_short=SHEET_S
         warns.append("Some cut lines are close to the sheet edge.")
     return {"pieces": len(placements), "warnings": warns, "source": pc.source,
             "piece_size_mm": [round(float(v), 1) for v in np.ptp(np.vstack(pc.outers), 0) * s]}
+
+
+# ================================================================ several designs on one sheet
+MULTI_MAX_FILES = 10
+
+
+def _templates(pc, s, RES, grow, rotate):
+    allp = np.vstack(pc.outers)
+    c0 = allp.mean(0)
+    tm = []
+    for k in (range(4) if rotate else range(1)):
+        R = rot_mat(k)
+        qs = [(p - c0) @ R.T * s for p in pc.outers]
+        mn = np.vstack(qs).min(0)
+        qs = [q - mn for q in qs]
+        mx = np.vstack(qs).max(0)
+        w, h = int(np.ceil(mx[0] / RES)) + 2 * grow + 2, int(np.ceil(mx[1] / RES)) + 2 * grow + 2
+        m = np.zeros((h, w), np.uint8)
+        for q in qs:
+            cv2.fillPoly(m, [np.round(q / RES + grow).astype(np.int32)], 1)
+        if grow:
+            m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1)))
+        tm.append((R, mn, m.astype(np.float32)))
+    return c0, tm
+
+
+def nest_multi(pieces, scales, counts, sheet_w, sheet_h, margin, gap, rotate=True):
+    """pieces share one sheet. counts[i] == 0 -> 'as many as fit', spread evenly between designs.
+    returns (placements, warnings, c0s); placement = dict(i, k, R, t)."""
+    warns = []
+    smallest = min(min(np.ptp(np.vstack(pc.outers), 0)) * s for pc, s in zip(pieces, scales))
+    RES = 0.5 if smallest < 80 else 1.0
+    W = int((sheet_w - 2 * margin) / RES)
+    H = int((sheet_h - 2 * margin) / RES)
+    grow = int(round(gap / 2.0 / RES))
+    c0s, tmpls = [], []
+    for pc, s in zip(pieces, scales):
+        c0, tm = _templates(pc, s, RES, grow, rotate)
+        c0s.append(c0)
+        tmpls.append(tm)
+    n = len(pieces)
+    for i in range(n):
+        if all(t[2].shape[0] > H or t[2].shape[1] > W for t in tmpls[i]):
+            raise PrepError("Design %d is bigger than the usable sheet area (%.0f x %.0f mm)." % (i + 1, sheet_w - 2 * margin, sheet_h - 2 * margin))
+    fill = all(c <= 0 for c in counts)
+    want = [500 if (fill or c <= 0) else int(c) for c in counts]
+    if not fill:
+        want = [int(c) if c > 0 else 0 for c in counts]
+    placed = [0] * n
+    done = [want[i] <= 0 for i in range(n)]
+    occ = np.zeros((H, W), np.float32)
+    placements = []
+    t_start = time.time()
+    # bigger designs first when exact counts are asked; round-robin (even mix) when filling the sheet
+    area = [poly_area(np.vstack(pc.outers)) * s * s for pc, s in zip(pieces, scales)]
+    order_big = sorted(range(n), key=lambda i: -area[i])
+
+    def place_one(i):
+        best = None
+        for k, (R, mn, m) in enumerate(tmpls[i]):
+            if m.shape[0] > H or m.shape[1] > W:
+                continue
+            res = cv2.matchTemplate(occ, m, cv2.TM_CCORR)
+            ys, xs = np.where(res < 0.5)
+            if len(ys) == 0:
+                continue
+            j = np.lexsort((xs, ys))[0]
+            y, x = int(ys[j]), int(xs[j])
+            score = (y + m.shape[0], x)
+            if best is None or score < best[0]:
+                best = (score, k, x, y)
+        if best is None:
+            return False
+        _, k, x, y = best
+        R, mn, m = tmpls[i][k]
+        occ[y:y + m.shape[0], x:x + m.shape[1]] = np.maximum(occ[y:y + m.shape[0], x:x + m.shape[1]], m)
+        tx = margin + x * RES + grow * RES
+        ty = margin + y * RES + grow * RES
+        t = scales[i] * (R @ (-c0s[i])) - mn + np.array([tx, ty])
+        placements.append({"i": i, "k": k, "R": R, "t": t})
+        placed[i] += 1
+        return True
+
+    timed_out = False
+    while not all(done):
+        if time.time() - t_start > NEST_TIME_BUDGET_S:
+            timed_out = True
+            break
+        if fill:
+            cand = [i for i in range(n) if not done[i]]
+            i = min(cand, key=lambda q: (placed[q], -area[q]))
+        else:
+            i = next(q for q in order_big if not done[q])
+        if not place_one(i):
+            done[i] = True
+        elif placed[i] >= want[i]:
+            done[i] = True
+    if timed_out:
+        warns.append("Layout time limit reached; stopped at %d pieces." % len(placements))
+    if not fill:
+        for i in range(n):
+            if want[i] > 0 and placed[i] < want[i]:
+                warns.append("Design %d: only %d of the %d requested pieces fit." % (i + 1, placed[i], want[i]))
+    for i in range(n):
+        if placed[i] == 0 and want[i] > 0:
+            warns.append("Design %d did not fit on the sheet." % (i + 1))
+    return placements, warns, c0s
+
+
+def sheet_svg_multi(pieces, scales, c0s, placements, sw, sh, proof=False):
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%.2fmm" height="%.2fmm" viewBox="0 0 %.2f %.2f">' % (sw, sh, sw, sh),
+             '<rect width="%.2f" height="%.2f" fill="#fff"/>' % (sw, sh), "<defs>"]
+    used = sorted(set(pl["i"] for pl in placements))
+    for i in used:
+        clip = "".join('<path d="M%s Z"/>' % " L".join("%.3f %.3f" % tuple(r) for r in p) for p in pieces[i].clip)
+        parts.append('<clipPath id="cl%d">%s</clipPath><g id="art%d"><g clip-path="url(#cl%d)">%s</g></g>' % (i, clip, i, i, pieces[i].art_svg))
+    parts.append("</defs>")
+    for pl in placements:
+        R, t, s = pl["R"], pl["t"], scales[pl["i"]]
+        parts.append('<use xlink:href="#art%d" transform="matrix(%.6f %.6f %.6f %.6f %.4f %.4f)"/>' % (pl["i"], s * R[0, 0], s * R[1, 0], s * R[0, 1], s * R[1, 1], t[0], t[1]))
+    parts.append(marks_svg(sw, sh))
+    if proof:
+        for pl in placements:
+            pc, s = pieces[pl["i"]], scales[pl["i"]]
+            for p in pc.outers + pc.holes:
+                q = to_sheet(p, s, c0s[pl["i"]], pl)
+                parts.append('<path d="M%s Z" fill="none" stroke="#f00" stroke-width="0.35"/>' % " L".join("%.3f %.3f" % tuple(r) for r in q))
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def build_plt_multi(pieces, scales, c0s, placements, sw, sh, tick=True):
+    """same machine format as build_plt (Variant A), several designs."""
+    U, E = PLT_UNITS_PER_MM, MARK_EDGE_MM
+    FW, FH = int(round((sh - 2 * E) * U)), int(round((sw - 2 * E) * U))
+    hdr = PLT_HEADER.format(W=FW, H=FH, SL=int(round(sh * U)), SS=int(round(sw * U)), E=int(round(E * U)))
+    out = [hdr + (PLT_TICK if tick else "")]
+
+    def fx(x, y):
+        return ((sh - E - y) * U, (sw - E - x) * U)
+
+    def emit(q):
+        pts = [tuple(int(round(v)) for v in fx(*r)) for r in _simp(q, PLT_SIMPLIFY_MM)]
+        pts.append(pts[0])
+        out.append("U%d,%d D%d,%d " % (pts[0] + pts[0]) + " ".join("D%d,%d" % u for u in pts[1:]) + " ")
+
+    items = []
+    for pl in placements:
+        pc, s, c0 = pieces[pl["i"]], scales[pl["i"]], c0s[pl["i"]]
+        items.append(([to_sheet(p, s, c0, pl) for p in pc.holes], [to_sheet(p, s, c0, pl) for p in pc.outers]))
+    cur = np.array([sw, sh])
+    todo = items[:]
+    while todo:
+        i = int(np.argmin([np.hypot(*(it[1][0][0] - cur)) for it in todo]))
+        holes, outers = todo.pop(i)
+        hs = holes[:]
+        c = outers[0][0]
+        while hs:
+            j = int(np.argmin([np.hypot(*(h[0] - c)) for h in hs]))
+            h = hs.pop(j)
+            emit(h)
+            c = h[0]
+        for o in outers:
+            emit(o)
+        cur = outers[-1][0]
+    return "".join(out).rstrip() + "\r\n"
+
+
+def process_multi(inputs, outdir, sheet_long=SHEET_LONG_MM, sheet_short=SHEET_SHORT_MM, gap_mm=3.0, border_mm=2.0,
+                  tick=True, cut_inner=False, rotate=True):
+    """inputs: list of dict(path, kind, piece_w_mm, copies). All designs on ONE sheet."""
+    if not inputs:
+        raise PrepError("No file received.")
+    if len(inputs) > MULTI_MAX_FILES:
+        raise PrepError("At most %d designs on one sheet." % MULTI_MAX_FILES)
+    os.makedirs(outdir, exist_ok=True)
+    sh, sw = float(max(sheet_long, sheet_short)), float(min(sheet_long, sheet_short))
+    pieces, scales, warns = [], [], []
+    with tempfile.TemporaryDirectory() as wd:
+        for n, it in enumerate(inputs):
+            sub = os.path.join(wd, "d%d" % n)
+            os.makedirs(sub)
+            try:
+                pc = load_piece(it["path"], it["kind"], it.get("piece_w_mm", 0), border_mm, cut_inner, sub)
+            except PrepError as e:
+                raise PrepError("Design %d: %s" % (n + 1, e))
+            pieces.append(pc)
+            scales.append(getattr(pc, "scale_hint", 1.0))
+            warns += ["Design %d: %s" % (n + 1, w) for w in pc.warnings]
+        counts = [int(it.get("copies", 0) or 0) for it in inputs]
+        placements, w2, c0s = nest_multi(pieces, scales, counts, sw, sh, SAFE_MARGIN_MM, float(gap_mm), rotate)
+        warns += w2
+        if not placements:
+            raise PrepError("No piece fits on the sheet.")
+        open(os.path.join(wd, "print.svg"), "w", encoding="utf8").write(sheet_svg_multi(pieces, scales, c0s, placements, sw, sh, False))
+        open(os.path.join(wd, "proof.svg"), "w", encoding="utf8").write(sheet_svg_multi(pieces, scales, c0s, placements, sw, sh, True))
+        run(["rsvg-convert", "-f", "pdf", "-o", os.path.join(outdir, "print.pdf"), os.path.join(wd, "print.svg")])
+        run(["rsvg-convert", "-f", "pdf", "-o", os.path.join(outdir, "proof.pdf"), os.path.join(wd, "proof.svg")])
+        run(["rsvg-convert", "-f", "png", "-w", "1200", "-o", os.path.join(outdir, "preview.png"), os.path.join(wd, "proof.svg")])
+    plt = build_plt_multi(pieces, scales, c0s, placements, sw, sh, tick)
+    open(os.path.join(outdir, "cut.plt"), "w", newline="", encoding="ascii").write(plt)
+    allq = np.vstack([to_sheet(p, scales[pl["i"]], c0s[pl["i"]], pl) for pl in placements for p in pieces[pl["i"]].outers])
+    if allq.min() < SAFE_MARGIN_MM - 1 or allq[:, 0].max() > sw - SAFE_MARGIN_MM + 1 or allq[:, 1].max() > sh - SAFE_MARGIN_MM + 1:
+        warns.append("Some cut lines are close to the sheet edge.")
+    designs = []
+    for i, (pc, s) in enumerate(zip(pieces, scales)):
+        designs.append({"pieces": sum(1 for pl in placements if pl["i"] == i),
+                        "piece_size_mm": [round(float(v), 1) for v in np.ptp(np.vstack(pc.outers), 0) * s]})
+    return {"pieces": len(placements), "warnings": warns, "designs": designs}

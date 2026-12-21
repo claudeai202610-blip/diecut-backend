@@ -112,6 +112,79 @@ def process():
     return jsonify(res)
 
 
+def _kind(head):
+    if head.startswith(b"%PDF"):
+        return "pdf", ".pdf"
+    if head.startswith(b"\x89PNG"):
+        return "image", ".png"
+    if head[:2] == b"\xff\xd8":
+        return "image", ".jpg"
+    return None, None
+
+
+@app.route("/process_multi", methods=["POST", "OPTIONS"])
+def process_multi():
+    """several designs on ONE sheet. multipart: file0..fileN, piece_w_mm_<i>, copies_<i> (0 = fill sheet)."""
+    if request.method == "OPTIONS":
+        return ("", 204)
+    cleanup()
+    job = uuid.uuid4().hex[:12]
+    jd = os.path.join(JOBS_DIR, job)
+    os.makedirs(jd, exist_ok=True)
+    try:
+        inputs = []
+        for i in range(dieprep.MULTI_MAX_FILES + 1):
+            f = request.files.get("file%d" % i)
+            if f is None or not f.filename:
+                break
+            if i >= dieprep.MULTI_MAX_FILES:
+                raise dieprep.PrepError("At most %d designs on one sheet." % dieprep.MULTI_MAX_FILES)
+            head = f.stream.read(8)
+            f.stream.seek(0)
+            kind, ext = _kind(head)
+            if kind is None:
+                raise dieprep.PrepError("Only PDF, PNG or JPG files are supported.")
+            src = os.path.join(jd, "input%d%s" % (i, ext))
+            f.save(src)
+            inputs.append({"path": src, "kind": kind,
+                           "piece_w_mm": num("piece_w_mm_%d" % i, 0, 0, 1500),
+                           "copies": int(num("copies_%d" % i, 0, 0, 1000))})
+        if not inputs:
+            raise dieprep.PrepError("No file received.")
+        res = dieprep.process_multi(
+            inputs, jd,
+            sheet_long=num("sheet_long_mm", dieprep.SHEET_LONG_MM, 100, 2000),
+            sheet_short=num("sheet_short_mm", dieprep.SHEET_SHORT_MM, 100, 2000),
+            gap_mm=num("gap_mm", 3.0, 0.5, 30),
+            border_mm=num("border_mm", 2.0, 0, 20),
+            tick=request.form.get("tick", "1") not in ("0", "false", "off"),
+            cut_inner=request.form.get("cut_inner", "0") in ("1", "true", "on"),
+            rotate=request.form.get("rotate", "1") not in ("0", "false", "off"),
+        )
+    except dieprep.PrepError as e:
+        shutil.rmtree(jd, ignore_errors=True)
+        return jsonify(ok=False, error=str(e)), 422
+    except Exception:
+        shutil.rmtree(jd, ignore_errors=True)
+        app.logger.exception("process_multi failed")
+        return jsonify(ok=False, error="Server error while preparing the sheet."), 500
+    for n in os.listdir(jd):                 # inputs are not needed any more
+        if n.startswith("input"):
+            try:
+                os.remove(os.path.join(jd, n))
+            except OSError:
+                pass
+    base = request.host_url.rstrip("/")
+    if request.headers.get("X-Forwarded-Proto") == "https":
+        base = base.replace("http://", "https://")
+    res.update(ok=True, job=job,
+               print_pdf="%s/files/%s/print.pdf" % (base, job),
+               plt="%s/files/%s/cut.plt" % (base, job),
+               proof_pdf="%s/files/%s/proof.pdf" % (base, job),
+               preview_png="%s/files/%s/preview.png" % (base, job))
+    return jsonify(res)
+
+
 @app.route("/files/<job>/<name>")
 def files(job, name):
     if name not in ("print.pdf", "cut.plt", "proof.pdf", "preview.png") or not job.isalnum():
